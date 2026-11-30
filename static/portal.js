@@ -43,6 +43,15 @@
     });
   }
 
+  document.querySelectorAll("form.pay-record").forEach(function (form) {
+    var status = form.querySelector('select[name="pay_status"]');
+    var extra = form.querySelector(".pay-paid-fields");
+    if (!status || !extra) return;
+    function syncPayFields() { extra.hidden = status.value !== "paid"; }
+    status.addEventListener("change", syncPayFields);
+    syncPayFields();
+  });
+
   document.querySelectorAll("form.day-form").forEach(function (form) {
     form.addEventListener("submit", function (event) {
       var cleared = false;

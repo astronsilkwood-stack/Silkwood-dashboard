@@ -3,8 +3,9 @@
 Separate from the staff PIN. Pages and JSON under /portal and /api/portal require a
 session cookie, except the login page and the bearer-key ingest/hours endpoints.
 The portal never takes a payment and never posts payroll. Mark as paid only
-stores the owner's own record. Pay rates and contract costs are shown only on
-the logged-in pages. They are not in the staff-hours feed.
+stores the owner's own record, including a contractor week marked Paid or
+Pending. Pay rates and contract costs are shown only on the logged-in pages.
+They are not in the staff-hours feed.
 """
 import csv, gzip, hashlib, hmac, io, json, os, re, secrets, zlib
 from datetime import date, datetime, timedelta
@@ -91,6 +92,7 @@ REDIRECT_OK = {href for href, _label, _key in NAV} | {"/portal/login", "/portal/
 PAID_STATUS = {"paid", "p", "void", "voided", "deleted", "draft", "cancelled", "canceled", "absent", "d"}
 XERO_PAID = {"paid", "p"}
 PAYMENT_METHODS = ("Card", "Cash", "Bank transfer", "Direct debit")
+CONTRACT_PAY_METHODS = ("Card", "Cash", "Bank transfer")
 _dummy_hash = None
 _ingest_hits = {}
 
@@ -229,6 +231,22 @@ CREATE TABLE IF NOT EXISTS portal_contract_entries(
   hours REAL, hourly_rate REAL, flat_amount REAL, cost REAL NOT NULL, notes TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, created_by TEXT NOT NULL, updated_by TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_portal_contract_date ON portal_contract_entries(work_date);
+-- Owner record that one contractor was paid for one Monday–Sunday week.
+-- No row means Pending. Nightly ingest does not write this table. Nothing here is sent to Xero.
+CREATE TABLE IF NOT EXISTS portal_contract_payments(
+  contractor_id INTEGER NOT NULL,
+  week_start TEXT NOT NULL,
+  status TEXT NOT NULL,
+  method TEXT,
+  paid_on TEXT,
+  amount REAL,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  PRIMARY KEY(contractor_id, week_start));
+CREATE INDEX IF NOT EXISTS ix_portal_contract_pay_week ON portal_contract_payments(week_start);
 -- Owner-entered daily rent for the portal Profit & Loss. Not sent to Xero.
 -- Nightly ingest does not write this table. A new effective_from keeps earlier rates.
 CREATE TABLE IF NOT EXISTS portal_rent_rates(
@@ -4327,6 +4345,7 @@ ERR_TEXT = {
     "missing": "That entry was not found.",
     "saved": "Saved.",
     "deleted": "Deleted.",
+    "pay": "Saved. This records the contractor payment here only. Nothing was paid and nothing was sent to Xero.",
 }
 
 
@@ -4346,7 +4365,12 @@ def _stat_pair(element_id, label, primary, primary_note, secondary=None, seconda
     )
 
 
-def wage_summary_html(view, bill):
+def _pending_pay_text(count, total):
+    label = "1 pending" if count == 1 else f"{int(count)} pending"
+    return f"{label} · {money(total or 0)}"
+
+
+def wage_summary_html(view, bill, pending_count=0, pending_total=None):
     note = missing_rate_note(view)
     note_html = f'<p class="callout" id="missing-rates">{h(note)}</p>' if note else ""
     super_label = employee_super_label(view)
@@ -4354,17 +4378,19 @@ def wage_summary_html(view, bill):
         "employee-wages", "Employees", bill["employee_excl"], "excl. super",
         bill["employee_incl"], super_label,
     )
+    pending = _pending_pay_text(pending_count, pending_total)
     contractors = (
         f'<div class="card stat" id="contractor-wages"><div class="lbl">Contractors</div>'
         f'<b id="contractor-wages-cost">{money(bill["contract"])}</b>'
-        f'<span>no super · <span class="pill">Contract</span></span></div>'
+        f'<span>no super · <span class="pill">Contract</span></span>'
+        f'<span id="contractor-pay-pending">{h(pending)}</span></div>'
     )
     combined = _stat_pair(
         "combined-wages", "Combined", bill["combined_excl"], "excl. super",
         bill["combined_incl"], "incl. super on employees only",
     )
     return f"""<section class="card" id="wage-bill"><h2>Wage bill</h2>
-<p class="help">Employee costs use the pay-rates upload and the rate for the day the shift started. Saturday, Sunday, and Queensland public holidays use their own rates. A public holiday on a weekend uses the public holiday rate. Christmas Eve uses that rate when the shift starts at or after 6pm. Super is each employee's super rate. Contractors are typed on this page, are not in the pay-rates list, and have no super.</p>
+<p class="help">Employee costs use the pay-rates upload and the rate for the day the shift started. Saturday, Sunday, and Queensland public holidays use their own rates. A public holiday on a weekend uses the public holiday rate. Christmas Eve uses that rate when the shift starts at or after 6pm. Super is each employee's super rate. Contractors are typed on this page, are not in the pay-rates list, and have no super. Pending on the contractor card is this week's contract cost that is still not marked paid.</p>
 <div class="grid g3">{employees}{contractors}{combined}</div>
 {note_html}</section>"""
 
@@ -4630,7 +4656,7 @@ def _week_total_html(entries):
     if hours is None and cost is None:
         return "—"
     shown = "—" if hours is None else hours_text(hours) + " h"
-    note = f'<small class="wage">{money(cost)} · no super</small>' if cost is not None else ""
+    note = f' <small class="wage">{money(cost)} · no super</small>' if cost is not None else ""
     return f"{h(shown)}{note}"
 
 
@@ -4654,7 +4680,93 @@ def _day_flag(day):
     return ""
 
 
-def contract_grid_html(user, monday, days, directory, contracts):
+def contract_payments_for_week(c, monday):
+    return {
+        row["contractor_id"]: row
+        for row in rows(c.execute(
+            "SELECT * FROM portal_contract_payments WHERE week_start=?",
+            (monday.isoformat(),),
+        ))
+    }
+
+
+def contract_pay_pending(people, payments):
+    """Count and total of this week's contract cost that is still not marked paid.
+
+    A contractor with no cost this week is not pay that is waiting.
+    """
+    count = 0
+    total = Decimal("0.00")
+    for person in people:
+        cost = _cost_sum(person.get("entries") or [])
+        payment = payments.get(person["id"]) if payments else None
+        if payment and (payment.get("status") or "") == "paid":
+            continue
+        if cost is None or cost <= 0:
+            continue
+        count += 1
+        total += cost
+    return count, total
+
+
+def _contract_method_options(current):
+    options = ['<option value="">Choose</option>']
+    for label in CONTRACT_PAY_METHODS:
+        selected = " selected" if label == current else ""
+        options.append(f'<option value="{h(label)}"{selected}>{h(label)}</option>')
+    return "".join(options)
+
+
+def contract_pay_badge(payment, element_id):
+    paid = bool(payment) and (payment.get("status") or "") == "paid"
+    if paid:
+        detail = f"{fmt_date(payment['paid_on'])} · {money(payment['amount'])} · {payment['method']}"
+        return (
+            f'<span class="pay-badge" id="{h(element_id)}">'
+            f'<span class="pill ok">Paid</span>'
+            f'<small class="wage">{h(detail)}</small></span>'
+        )
+    return (
+        f'<span class="pay-badge" id="{h(element_id)}">'
+        f'<span class="pill warn">Pending</span></span>'
+    )
+
+
+def contract_pay_form(user, monday, person, payment, week_cost):
+    paid = bool(payment) and (payment.get("status") or "") == "paid"
+    pending_selected = "" if paid else " selected"
+    paid_selected = " selected" if paid else ""
+    if paid:
+        paid_on = payment["paid_on"]
+        amount = _amount_value(payment["amount"])
+        method = payment.get("method") or ""
+        note = payment.get("note") or ""
+    else:
+        paid_on = today().isoformat()
+        amount = "" if week_cost is None else _amount_value(week_cost)
+        method = ""
+        note = ""
+    name = person["name"]
+    return f"""<form method="post" action="/portal/hours" class="pay-record">
+<input type="hidden" name="csrf" value="{h(user['csrf'])}">
+<input type="hidden" name="week" value="{h(monday.isoformat())}">
+<input type="hidden" name="action" value="save_contract_payment">
+<input type="hidden" name="contractor_id" value="{int(person['id'])}">
+<label class="f">Payment<select name="pay_status">
+<option value="pending"{pending_selected}>Pending</option>
+<option value="paid"{paid_selected}>Paid</option>
+</select></label>
+<div class="pay-paid-fields">
+<label class="f">Paid date<input type="date" name="paid_on" value="{h(paid_on)}" aria-label="{h(name)} paid date"></label>
+<label class="f">Amount<input name="amount" inputmode="decimal" value="{h(amount)}" autocomplete="off" aria-label="{h(name)} amount paid"></label>
+<label class="f">Method<select name="method" aria-label="{h(name)} payment method">{_contract_method_options(method)}</select></label>
+<label class="f">Note<input name="note" maxlength="500" value="{h(note)}" autocomplete="off" aria-label="{h(name)} payment note"></label>
+</div>
+<button class="btn sm" type="submit">Save payment</button>
+</form>"""
+
+
+def contract_grid_html(user, monday, days, directory, contracts, payments):
     day_isos = [day["date"] for day in days]
     people = contract_people(directory, contracts, day_isos)
     period = period_label(monday)
@@ -4675,9 +4787,15 @@ def contract_grid_html(user, monday, days, directory, contracts):
         part = _hours_sum(person["entries"])
         if part is not None:
             grand_hours.append(part)
+        payment = (payments or {}).get(person["id"])
+        week_cost = _cost_sum(person["entries"])
+        badge = contract_pay_badge(payment, f'contract-pay-{person["id"]}')
+        card_badge = contract_pay_badge(payment, f'contract-pay-card-{person["id"]}')
+        pay_form = contract_pay_form(user, monday, person, payment, week_cost)
         rows_html.append(
             f'<tr id="contract-person-{person["id"]}">'
             f'<th scope="row" class="person-cell">{person_toggle(dom, person["name"])}'
+            f'{badge}'
             f'{_days_form(user, monday, form_id, person["id"])}'
             f'<label class="f">Hourly rate<input class="day-rate" form="{form_id}" name="hourly_rate" '
             f'inputmode="decimal" value="{h(rate_value)}" aria-label="{h(person["name"])} hourly rate" '
@@ -4685,7 +4803,7 @@ def contract_grid_html(user, monday, days, directory, contracts):
             f'<button class="btn sm" type="submit" form="{form_id}">Save days</button></th>'
             f'{"".join(cells)}<td class="num total">{week}</td></tr>'
         )
-        rows_html.append(person_panel(dom, colspan, breakdown))
+        rows_html.append(person_panel(dom, colspan, breakdown + pay_form))
         card_lines = []
         for day in days:
             entries = person["by_day"].get(day["date"], [])
@@ -4695,6 +4813,7 @@ def contract_grid_html(user, monday, days, directory, contracts):
         cards.append(
             f'<article class="card person" id="contract-card-{person["id"]}">'
             f'{person_sheet(person["name"], breakdown)}'
+            f'{card_badge}'
             f'<form method="post" action="/portal/hours" id="contract-card-form-{person["id"]}" class="day-form">'
             f'<input type="hidden" name="csrf" value="{h(user["csrf"])}">'
             f'<input type="hidden" name="week" value="{h(monday.isoformat())}">'
@@ -4704,7 +4823,8 @@ def contract_grid_html(user, monday, days, directory, contracts):
             f'value="{h(rate_value)}" aria-label="{h(person["name"])} hourly rate"></label>'
             f'<ul class="days">{"".join(card_lines)}</ul>'
             f'<p>Week <b>{week}</b></p>'
-            f'<button class="btn" type="submit">Save days</button></form></article>'
+            f'<button class="btn" type="submit">Save days</button></form>'
+            f'{pay_form}</article>'
         )
     add_id = "contract-days-new"
     add_cells = []
@@ -4759,7 +4879,7 @@ def _contract_basis(row):
     return f"{hours_text(row['hours'])} h × {money(row['hourly_rate'])}/h"
 
 
-def contract_section_html(c, user, monday, days, contracts):
+def contract_section_html(c, user, monday, days, contracts, payments):
     directory = contractor_directory(c)
     rates = {}
     saved = []
@@ -4799,9 +4919,9 @@ def contract_section_html(c, user, monday, days, contracts):
 <input type="hidden" name="action" value="delete_contract"><input type="hidden" name="contract_id" value="{row['id']}">
 <button class="btn danger" type="submit">Delete</button></form></details>""")
     listing = "".join(rows_html) or '<p class="empty">No contract entries this week.</p>'
-    grid = contract_grid_html(user, monday, days, directory, contracts)
+    grid = contract_grid_html(user, monday, days, directory, contracts, payments)
     return f"""<section class="card" id="contract-hours"><h2>Contract hours</h2>
-<p class="help">Daily hours for contractors paid outside the pay run. No super. The week grid matches the pay run. Tap a name for the date, hours, rate, and cost. Type hours for a day and save. Leave a day blank and save to remove that day's hours. The hourly rate is remembered for the person. A flat amount, or more than one entry on the same day, stays as entered and is edited in the list below. These hours are not in the hours CSV or the staff-hours feed, so they are not part of the pay run. They are included in the wage bill on this page and in wages vs sales.</p>
+<p class="help">Daily hours for contractors paid outside the pay run. No super. The week grid matches the pay run. Tap a name for the date, hours, rate, and cost, and to mark that week Paid or Pending. Type hours for a day and save. Leave a day blank and save to remove that day's hours. The hourly rate is remembered for the person. A flat amount, or more than one entry on the same day, stays as entered and is edited in the list below. These hours are not in the hours CSV or the staff-hours feed, so they are not part of the pay run. They are included in the wage bill on this page and in wages vs sales. Each contractor stays Pending until that week is marked Paid. Paid saves the date, the amount (this week's cost if the amount is left blank), and Card, Cash, or Bank transfer, with an optional note. It is a record only. It does not pay the contractor and it does not send anything to Xero. Nightly ingest does not change it.</p>
 {saved_line}
 {grid}
 <h3>Entries this week</h3>
@@ -5112,6 +5232,109 @@ def save_contract_days(c, actor, form):
             _save_hourly_day(c, actor, contractor, iso, hours, rate, current)
 
 
+def _contract_pay_method(raw):
+    method = " ".join(str(raw or "").split())
+    if method not in CONTRACT_PAY_METHODS:
+        raise ValueError("Choose Card, Cash, or Bank transfer.")
+    return method
+
+
+def _contract_pay_status(raw):
+    status = " ".join(str(raw or "").split()).lower()
+    if status not in ("pending", "paid"):
+        raise ValueError("Choose Pending or Paid.")
+    return status
+
+
+def _contract_pay_snapshot(name, monday, row):
+    week = monday.isoformat() if isinstance(monday, date) else monday
+    if not row:
+        return {"name": name, "week": week, "status": "pending"}
+    amount = row.get("amount")
+    return {
+        "name": name,
+        "week": week,
+        "status": row.get("status") or "pending",
+        "method": row.get("method") or "",
+        "date": row.get("paid_on") or "",
+        "amount": None if amount is None else float(_cents(amount)),
+        "note": row.get("note") or "",
+    }
+
+
+def _week_contract_cost(c, contractor_id, dates):
+    found = rows(c.execute(
+        """SELECT cost FROM portal_contract_entries
+           WHERE contractor_id=? AND work_date>=? AND work_date<=?""",
+        (contractor_id, dates[0], dates[-1]),
+    ))
+    return _cost_sum(found)
+
+
+def save_contract_payment(c, actor, form):
+    """Record Paid or Pending for one contractor for one week.
+
+    Paid stores the date, amount, and method on this portal only. It does not
+    pay the contractor and it does not write Xero. Nightly ingest never calls this.
+    A blank amount uses that week's contract cost. Pending removes the record.
+    """
+    monday, dates = _posted_week(form.get("week"))
+    contractor = one(c.execute(
+        "SELECT * FROM portal_contractors WHERE id=?",
+        (form_id(form.get("contractor_id")),),
+    ))
+    if not contractor:
+        raise ValueError("That contractor was not found.")
+    status = _contract_pay_status(form.get("pay_status"))
+    week = monday.isoformat()
+    existing = one(c.execute(
+        "SELECT * FROM portal_contract_payments WHERE contractor_id=? AND week_start=?",
+        (contractor["id"], week),
+    ))
+    if status == "pending":
+        if not existing:
+            return
+        before = _contract_pay_snapshot(contractor["name"], monday, existing)
+        c.execute(
+            "DELETE FROM portal_contract_payments WHERE contractor_id=? AND week_start=?",
+            (contractor["id"], week),
+        )
+        audit(c, actor, "mark_contract_pending", None, None, before, {
+            "name": contractor["name"], "week": week, "status": "pending",
+        })
+        return
+    method = _contract_pay_method(form.get("method"))
+    paid_on = _payment_date(form.get("paid_on"))
+    amount = _payment_amount(form.get("amount"), _week_contract_cost(c, contractor["id"], dates) or 0)
+    note = _payment_note(form.get("note"))
+    after = {
+        "name": contractor["name"],
+        "week": week,
+        "status": "paid",
+        "method": method,
+        "date": paid_on,
+        "amount": float(_cents(amount)),
+        "note": note or "",
+    }
+    before = _contract_pay_snapshot(contractor["name"], monday, existing)
+    if existing and before == after:
+        return
+    now_s = stamp()
+    c.execute(
+        """INSERT INTO portal_contract_payments(
+             contractor_id, week_start, status, method, paid_on, amount, note,
+             created_at, updated_at, created_by, updated_by)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(contractor_id, week_start) DO UPDATE SET
+             status=excluded.status, method=excluded.method, paid_on=excluded.paid_on,
+             amount=excluded.amount, note=excluded.note,
+             updated_at=excluded.updated_at, updated_by=excluded.updated_by""",
+        (contractor["id"], week, "paid", method, paid_on, float(amount), note,
+         now_s, now_s, actor, actor),
+    )
+    audit(c, actor, "mark_contract_paid", None, None, None if not existing else before, after)
+
+
 def page_hours(c, user, query, error=""):
     try:
         anchor = date.fromisoformat(query.get("week")) if query.get("week") else today()
@@ -5128,6 +5351,9 @@ def page_hours(c, user, query, error=""):
     period = period_label(monday)
     pay_span = len(payload["days"]) + 2
     contracts = contract_between(c, monday, week_end)
+    payments = contract_payments_for_week(c, monday)
+    shown = contract_people(contractor_directory(c), contracts, [day["date"] for day in payload["days"]])
+    pending_count, pending_total = contract_pay_pending(shown, payments)
     wage_view = build_wage_view(payload["people"], load_rate_index(c))
     wage_by_id = {person["id"]: person for person in wage_view["people"]}
     bill = wage_bill(wage_view, contracts)
@@ -5228,12 +5454,12 @@ def page_hours(c, user, query, error=""):
 <form method="get" action="/portal/hours"><label class="f">Week of<input type="date" name="week" value="{h(monday.isoformat())}"></label><button class="btn sm" type="submit">Show</button></form>
 <a class="btn ghost sm" href="/portal/hours?week={next_w}">Next week</a>
 <a class="btn sm" href="/portal/hours.csv?week={h(monday.isoformat())}">Download CSV</a></div>
-{wage_summary_html(wage_view, bill)}
+{wage_summary_html(wage_view, bill, pending_count, pending_total)}
 <section class="card" id="hours-week"><h2>Pay run</h2>
 <p class="help">Employee hours by day for this week. Tap a name for the rate and cost.</p>
 <div class="lbl">Grand total</div><b class="stat" id="grand-total">{h(hours_text(payload['grandTotal']))} h</b>
 <p class="help">Employee hours only. Contract hours are not in this total.</p>{table}</section>
-{contract_section_html(c, user, monday, payload["days"], contracts)}
+{contract_section_html(c, user, monday, payload["days"], contracts, payments)}
 <section class="card"><h2>Add a shift</h2>
 <form method="post" action="/portal/hours"><input type="hidden" name="csrf" value="{h(user['csrf'])}"><input type="hidden" name="week" value="{h(monday.isoformat())}"><input type="hidden" name="action" value="save_shift">
 <div class="row"><label class="f">Staff<select name="person_id" required>{options or '<option value="">Add staff first</option>'}</select></label>
@@ -5269,6 +5495,27 @@ def describe_audit(row):
     if row["action"] == "delete_shift":
         b = before or {}
         return f"deleted {b.get('staff', '')} {b.get('date', '')} {b.get('start', '')}–{b.get('finish', '')}"
+    if row["action"] == "mark_contract_paid":
+        snap = after or {}
+        when = snap.get("date") or ""
+        week = snap.get("week") or ""
+        try:
+            when = fmt_date(when) if when else ""
+            week = fmt_date(week) if week else ""
+        except ValueError:
+            pass
+        return (
+            f"marked {snap.get('name', '')} paid {money(snap.get('amount'))} "
+            f"by {snap.get('method', '')} on {when} for the week of {week}"
+        )
+    if row["action"] == "mark_contract_pending":
+        snap = before or after or {}
+        week = snap.get("week") or ""
+        try:
+            week = fmt_date(week) if week else ""
+        except ValueError:
+            pass
+        return f"marked {snap.get('name', '')} pending for the week of {week}"
     if row["action"] in ("add_contract", "edit_contract", "delete_contract"):
         snap = after or before or {}
         if snap.get("flat") is not None:
@@ -6018,12 +6265,14 @@ def handle_hours_post(handler, user, form):
             before = shift_snapshot(current, current["name"])
             c.execute("DELETE FROM portal_roster WHERE id=?", (current["id"],))
             audit(c, actor, "delete_shift", current["person_id"], current["id"], before, None)
-        elif action in ("save_contract", "delete_contract", "save_contract_days"):
+        elif action in ("save_contract", "delete_contract", "save_contract_days", "save_contract_payment"):
             try:
                 if action == "delete_contract":
                     delete_contract(c, actor, form)
                 elif action == "save_contract_days":
                     save_contract_days(c, actor, form)
+                elif action == "save_contract_payment":
+                    save_contract_payment(c, actor, form)
                 else:
                     save_contract(c, actor, form)
             except ValueError as ex:
@@ -6035,11 +6284,14 @@ def handle_hours_post(handler, user, form):
         c.commit()
     finally:
         c.close()
+    if action == "save_contract_payment":
+        log("owner contract payment saved")
     dest = "/portal/hours"
+    ok = "pay" if action == "save_contract_payment" else "saved"
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", week or ""):
-        dest += "?week=" + week + "&ok=saved"
+        dest += "?week=" + week + "&ok=" + ok
     else:
-        dest += "?ok=saved"
+        dest += "?ok=" + ok
     handler.redirect(dest)
 
 
