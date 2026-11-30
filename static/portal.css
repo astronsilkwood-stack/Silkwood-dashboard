@@ -158,6 +158,14 @@ tr.supplier-head .mini{font-weight:600}
 .pay-form summary.btn{width:100%}
 .pay-form summary::-webkit-details-marker{display:none}
 .pay-form form{display:grid;gap:8px;margin-top:8px}
+.pay-badge{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:4px 0}
+.pay-badge .wage{flex-basis:100%;margin:0}
+.pay-record{display:grid;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--bd)}
+.pay-paid-fields{display:grid;gap:8px}
+tr.person-panel .pay-record{max-width:42rem}
+tr.person-panel .pay-paid-fields{grid-template-columns:1fr 1fr}
+.card.person p .wage{display:block}
+.pay-record[hidden],.pay-paid-fields[hidden]{display:none}
 .pay-meta{color:var(--sl2);font-size:14px;margin:4px 0 0}
 .pay-state{font-weight:800}
 .pay-state.await{color:#8a5a12}

@@ -54,6 +54,7 @@ class PortalTest(unittest.TestCase):
         c.execute("DELETE FROM portal_roster_audit")
         c.execute("DELETE FROM portal_roster")
         c.execute("DELETE FROM portal_people")
+        c.execute("DELETE FROM portal_contract_payments")
         c.execute("DELETE FROM portal_contract_entries")
         c.execute("DELETE FROM portal_contractors")
         c.execute("DELETE FROM portal_blobs WHERE dataset='pay-rates'")
@@ -864,6 +865,263 @@ class PortalTest(unittest.TestCase):
         self.assertNotIn("Samira", csv_text)
         self.assertNotIn("Riley", csv_text)
         self.assertNotIn("90.00", csv_text)
+
+    def test_contract_week_paid_or_pending(self):
+        self.login()
+
+        def post(fields, week="2026-11-09"):
+            page = self.authed("GET", f"/portal/hours?week={week}")[2].decode()
+            fields = dict(fields)
+            fields["csrf"] = self.csrf_from(page)
+            fields["week"] = week
+            return self.authed("POST", "/portal/hours", urlencode(fields))
+
+        def show(week="2026-11-09"):
+            return self.authed("GET", f"/portal/hours?week={week}")[2].decode()
+
+        self.assertEqual(post({
+            "action": "save_contract", "name": "Pat", "work_date": "2026-11-11",
+            "pay_style": "hourly", "hours": "4", "hourly_rate": "40",
+        })[0], 302)
+        self.assertEqual(post({
+            "action": "save_contract", "name": "Pat", "work_date": "2026-11-14",
+            "pay_style": "hourly", "hours": "2",
+        })[0], 302)
+        self.assertEqual(post({
+            "action": "save_contract", "name": "Riley", "work_date": "2026-11-10",
+            "pay_style": "flat", "flat_amount": "90",
+        })[0], 302)
+        self.assertEqual(post({
+            "action": "save_contract_days", "name": "Ned", "hourly_rate": "30",
+            "hours_2026-11-09": "1",
+        })[0], 302)
+        page = show()
+        ned = re.search(r'for="open-contract-(\d+)">Ned<span', page).group(1)
+        self.assertEqual(post({
+            "action": "save_contract_days", "contractor_id": ned, "hours_2026-11-09": "",
+        })[0], 302)
+        page = show()
+        pat = re.search(r'for="open-contract-(\d+)">Pat<span', page).group(1)
+        riley = re.search(r'for="open-contract-(\d+)">Riley<span', page).group(1)
+        self.assertIn('id="contractor-wages-cost">$330.00', page)
+        self.assertIn('id="contractor-pay-pending">2 pending · $330.00', page)
+        self.assertIn("still not marked paid", page)
+        self.assertIn("does not pay the contractor", page)
+        self.assertIn("does not send anything to Xero", page)
+        self.assertIn("Nightly ingest does not change it", page)
+        pat_row = page.split(f'id="contract-person-{pat}"', 1)[1].split("</tr>", 1)[0]
+        riley_row = page.split(f'id="contract-person-{riley}"', 1)[1].split("</tr>", 1)[0]
+        ned_row = page.split(f'id="contract-person-{ned}"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('class="pill warn">Pending</span>', pat_row)
+        self.assertIn('class="pill warn">Pending</span>', riley_row)
+        self.assertIn('class="pill warn">Pending</span>', ned_row)
+        pat_panel = page.split(f'id="contract-{pat}-break"', 1)[1].split("</tr>", 1)[0]
+        riley_panel = page.split(f'id="contract-{riley}-break"', 1)[1].split("</tr>", 1)[0]
+        ned_panel = page.split(f'id="contract-{ned}-break"', 1)[1].split("</tr>", 1)[0]
+        pat_card = page.split(f'id="contract-card-{pat}"', 1)[1].split("</article>", 1)[0]
+        self.assertIn('value="240.00" autocomplete="off" aria-label="Pat amount paid"', pat_panel)
+        self.assertIn('value="90.00" autocomplete="off" aria-label="Riley amount paid"', riley_panel)
+        self.assertIn('value="" autocomplete="off" aria-label="Ned amount paid"', ned_panel)
+        self.assertIn('name="pay_status"', pat_card)
+        self.assertIn('Save payment', pat_card)
+        self.assertIn('id="contract-pay-card-%s"' % pat, page)
+        self.assertIn(">Card<", page)
+        self.assertIn(">Cash<", page)
+        self.assertIn(">Bank transfer<", page)
+        self.assertNotIn(">Direct debit<", page.split('id="contract-hours"', 1)[1])
+        self.assertIn('id="contract-grand-total">6 h', page)
+
+        def pay_count():
+            c = server.db()
+            n = c.execute("SELECT COUNT(*) AS n FROM portal_contract_payments").fetchone()["n"]
+            c.close()
+            return n
+
+        self.assertEqual(pay_count(), 0)
+        refused = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-11", "method": "Direct debit", "amount": "240",
+        })
+        self.assertEqual(refused[0], 400)
+        self.assertIn("Choose Card, Cash, or Bank transfer.", refused[2].decode())
+        refused = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-12", "method": "Cash", "amount": "240",
+        })
+        self.assertEqual(refused[0], 400)
+        self.assertIn("Payment date must be from 2024 through today", refused[2].decode())
+        refused = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-11", "method": "Cash", "amount": "240",
+            "note": "card 4242424242424242",
+        })
+        self.assertEqual(refused[0], 400)
+        self.assertIn("Note cannot include a card number.", refused[2].decode())
+        refused = post({
+            "action": "save_contract_payment", "contractor_id": "999999", "pay_status": "pending",
+        })
+        self.assertEqual(refused[0], 400)
+        self.assertIn("That contractor was not found.", refused[2].decode())
+        refused = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "void",
+            "paid_on": "2026-11-11", "method": "Cash",
+        })
+        self.assertEqual(refused[0], 400)
+        self.assertIn("Choose Pending or Paid.", refused[2].decode())
+        self.assertEqual(pay_count(), 0)
+        c = server.db()
+        costs = [row["cost"] for row in c.execute(
+            "SELECT cost FROM portal_contract_entries ORDER BY cost"
+        ).fetchall()]
+        c.close()
+        self.assertEqual(costs, [80, 90, 160])
+
+        saved = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-11", "method": "Cash", "amount": "", "note": "till cash",
+        })
+        self.assertEqual(saved[0], 302)
+        self.assertIn("ok=pay", saved[1].get("Location", ""))
+        page = self.authed("GET", saved[1]["Location"])[2].decode()
+        self.assertIn("Nothing was paid and nothing was sent to Xero.", page)
+        self.assertIn('id="contractor-wages-cost">$330.00', page)
+        self.assertIn('id="contractor-pay-pending">1 pending · $90.00', page)
+        self.assertIn('id="contract-grand-total">6 h', page)
+        pat_row = page.split(f'id="contract-person-{pat}"', 1)[1].split("</tr>", 1)[0]
+        pat_panel = page.split(f'id="contract-{pat}-break"', 1)[1].split("</tr>", 1)[0]
+        pat_card = page.split(f'id="contract-card-{pat}"', 1)[1].split("</article>", 1)[0]
+        self.assertIn('class="pill ok">Paid</span>', pat_row)
+        self.assertIn("11 Nov 2026 · $240.00 · Cash", pat_row)
+        self.assertNotIn('name="pay_status"', pat_row)
+        self.assertIn('value="paid" selected', pat_panel)
+        self.assertIn('value="till cash"', pat_panel)
+        self.assertIn('value="paid" selected', pat_card)
+        self.assertIn('value="till cash"', pat_card)
+        riley_row = page.split(f'id="contract-person-{riley}"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('class="pill warn">Pending</span>', riley_row)
+        self.assertNotIn('class="pill ok"', riley_row)
+        c = server.db()
+        row = c.execute("SELECT * FROM portal_contract_payments").fetchone()
+        self.assertEqual(row["contractor_id"], int(pat))
+        self.assertEqual(row["week_start"], "2026-11-09")
+        self.assertEqual(row["status"], "paid")
+        self.assertEqual(row["method"], "Cash")
+        self.assertEqual(row["paid_on"], "2026-11-11")
+        self.assertEqual(row["amount"], 240)
+        self.assertEqual(row["note"], "till cash")
+        self.assertEqual(row["created_by"], "astron")
+        audits = c.execute(
+            "SELECT action FROM portal_roster_audit WHERE action='mark_contract_paid'"
+        ).fetchall()
+        c.close()
+        self.assertEqual(len(audits), 1)
+        self.assertIn("marked Pat paid $240.00 by Cash on 11 Nov 2026 for the week of 9 Nov 2026", page)
+
+        again = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-11", "method": "Cash", "amount": "240.00", "note": "till cash",
+        })
+        self.assertEqual(again[0], 302)
+        c = server.db()
+        self.assertEqual(c.execute(
+            "SELECT COUNT(*) AS n FROM portal_roster_audit WHERE action='mark_contract_paid'"
+        ).fetchone()["n"], 1)
+        c.close()
+
+        other = show("2026-11-02")
+        self.assertIn('id="contractor-pay-pending">0 pending · $0.00', other)
+        other_pat = other.split(f'id="contract-person-{pat}"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('class="pill warn">Pending</span>', other_pat)
+        self.assertNotIn("till cash", other_pat)
+
+        updated = post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "paid",
+            "paid_on": "2026-11-10", "method": "Bank transfer", "amount": "200", "note": "part",
+        })
+        self.assertEqual(updated[0], 302)
+        c = server.db()
+        row = c.execute("SELECT method, paid_on, amount, note FROM portal_contract_payments").fetchone()
+        self.assertEqual(row["method"], "Bank transfer")
+        self.assertEqual(row["paid_on"], "2026-11-10")
+        self.assertEqual(row["amount"], 200)
+        self.assertEqual(row["note"], "part")
+        kept = (
+            row["method"], row["paid_on"], row["amount"], row["note"],
+        )
+        c.close()
+        self.assertEqual(self.ingest("pay-rates", {"asOf": "2026-11-11", "employees": [
+            {"name": "Alex", "ordinary": 32, "saturday": 48, "sunday": 64, "publicHoliday": 80, "superRate": 0.12},
+        ]})[0], 200)
+        self.assertEqual(self.ingest("sales", {"asOf": "2026-11-12", "latestSalesDate": "2026-11-12", "periods": [{"daily": [
+            {"date": "2026-11-27", "total": 10, "shop": 4, "fuel": 6, "gp": 1},
+        ]}]})[0], 200)
+        self.assertEqual(self.ingest("invoices", {"date": "2026-11-11", "invoices": [{
+            "supplier": "Pay Test Co", "invoice_number": "PT-1", "date": "2026-11-01",
+            "due_date": "2026-11-20", "amount_due": 12, "status": "unpaid",
+        }]})[0], 200)
+        self.assertEqual(self.ingest("xero-pnl", {"month": "2026-11", "accounts": [{
+            "section": "Less Operating Expenses", "accountName": "Wages and Salaries",
+            "accountId": "contract-pay-test", "amount": 10,
+        }]})[0], 200)
+        c = server.db()
+        row = c.execute("SELECT method, paid_on, amount, note FROM portal_contract_payments").fetchone()
+        self.assertEqual((row["method"], row["paid_on"], row["amount"], row["note"]), kept)
+        self.assertEqual(c.execute("SELECT COUNT(*) AS n FROM portal_contract_entries").fetchone()["n"], 3)
+        c.execute("DELETE FROM portal_sales_days WHERE date='2026-11-27'")
+        c.execute("DELETE FROM portal_invoices WHERE supplier='Pay Test Co'")
+        c.commit()
+        c.close()
+        page = show()
+        self.assertIn('id="contractor-pay-pending">1 pending · $90.00', page)
+        self.assertIn('id="contractor-wages-cost">$330.00', page)
+        self.assertIn("10 Nov 2026 · $200.00 · Bank transfer", page)
+
+        code, _, body, _ = self.request(
+            "GET", "/api/portal/staff-hours?week=2026-11-09",
+            headers={"Authorization": "Bearer test-ingest-key"},
+        )
+        self.assertEqual(code, 200)
+        raw = body.decode()
+        self.assertNotIn("Pat", raw)
+        self.assertNotIn("Riley", raw)
+        self.assertNotIn("Bank transfer", raw)
+        self.assertNotIn("till cash", raw)
+        self.assertNotIn("part", raw)
+        csv_text = self.authed("GET", "/portal/hours.csv?week=2026-11-09")[2].decode("utf-8-sig")
+        self.assertNotIn("Pat", csv_text)
+        self.assertNotIn("Riley", csv_text)
+        self.assertNotIn("200.00", csv_text)
+        self.assertEqual(self.authed("POST", "/api/portal/contract-payments", "{}")[0], 404)
+        logged_out = self.request("POST", "/portal/hours", urlencode({
+            "action": "save_contract_payment", "contractor_id": pat, "week": "2026-11-09",
+            "pay_status": "pending",
+        }), {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(logged_out[0], 302)
+        self.assertEqual(logged_out[1].get("Location"), "/portal/login")
+        page = show()
+        csrf = self.csrf_from(page)
+        bad = self.authed("POST", "/portal/hours", urlencode({
+            "csrf": "not-the-token", "week": "2026-11-09", "action": "save_contract_payment",
+            "contractor_id": pat, "pay_status": "pending",
+        }))
+        self.assertEqual(bad[0], 403)
+        c = server.db()
+        self.assertEqual(c.execute("SELECT amount FROM portal_contract_payments").fetchone()["amount"], 200)
+        c.close()
+
+        self.assertEqual(post({
+            "action": "save_contract_payment", "contractor_id": pat, "pay_status": "pending",
+        })[0], 302)
+        page = show()
+        self.assertIn('id="contractor-pay-pending">2 pending · $330.00', page)
+        pat_row = page.split(f'id="contract-person-{pat}"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('class="pill warn">Pending</span>', pat_row)
+        self.assertNotIn("10 Nov 2026 · $200.00 · Bank transfer", pat_row)
+        pat_panel = page.split(f'id="contract-{pat}-break"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('value="pending" selected', pat_panel)
+        self.assertIn("marked Pat pending for the week of 9 Nov 2026", page)
+        self.assertEqual(pay_count(), 0)
+        self.assertIn('id="contractor-wages-cost">$330.00', page)
 
     def test_optional_insight_generator_stays_off(self):
         tiny = {"asOf": "2026-07-02", "latestSalesDate": "2026-07-02", "periods": [{"daily": [
