@@ -482,6 +482,18 @@ Post that body with the existing ingest key. Do not put the key in the file or o
 
 `month` is `YYYY-MM`. `asOf` is optional (`YYYY-MM-DD`). If it is omitted, the portal uses the last day of that month. `source` is optional. `accounts` is required and must not be empty. `section` is the Xero section title, such as `Less Cost of Sales` or `Less Operating Expenses`. `accountName` is the account name. `accountId` is the Xero account id. `amount` is the ex-GST dollars Xero prints, and may be negative. Do not send a field named `account`. That name is reserved for bank details and the upload is rejected. A `200` body is `{"ok":true,"dataset":"xero-pnl","asOf":"2026-10-31","month":"2026-10","accounts":13}`. `accounts` is how many rows this upload stored.
 
+### Owner board
+
+These pages are part of the owner login. Staff PIN routes do not show them. Nothing on them is sent to Xero, and nothing is paid.
+
+The overview opens with the latest completed day against the same weekday last week. Last year is that month’s daily average, because last year is stored as a month, not as a weekday. The monthly shop, food, and fuel-litre file is used when it has been posted. If a figure is missing there, the page uses the PLU month already stored: shop sales, the Roadhouse group for the kitchen, and fuel litres, divided by the days on that report. A figure in neither place stays blank. Under that is a twelve-week till trend. Weeks with no file are left blank, not shown as zero.
+
+`/portal/week` is the Monday–Sunday result. Fuel income is commission ex GST, not pump sales. Shop and kitchen are shown separately; the kitchen is already inside shop sales and is not added again. COGS is goods on supplier bills, ex GST, by bill date. United fuel direct debits stay out of COGS, because the commission is already after the fuel cost. Wages are the staff-hours cost including super, plus contract costs. Other expenses are the other supplier bills plus the daily rent typed on Profit & Loss. A line is green or red only against a target, or against last year’s daily average where that month is loaded.
+
+`/portal/targets` stores daily, weekly, and monthly goals for shop sales (inc GST), kitchen sales (inc GST), fuel litres, GP%, and wage % of sales. Shop sales include the kitchen. GP% is the till margin on covered shop sales. Wage % matches the overview: wages including super, plus contracts, divided by till sales ex GST. An unfinished week or month is judged on the pace so far. Green is on the right side of the target, amber is within 5%, red is further off. The owner has to enter these. Nothing is assumed.
+
+`/portal/cogs` compares each supplier’s bills, ex GST, with the week before. A higher bill is marked up. `/portal/labour` shows wages against sales, and rostered hours against actual hours for Kitchen (back of house) and Shop / site (front of house). Shifts have no area until one is set on Staff hours, so unassigned hours stay in their own line. Roster hours are a number per area per day, not a named person. `/portal/recipes` is a recipe card: quantity times unit cost, ex GST. A PLU uses a cost override when one applies, otherwise the till cost. The suggested price holds the target GP (45% unless changed), rounded to the nearest 5c or 10c and up to the next step when the nearest price would fall short. `/portal/explorer` changes volume, shop and online prices, GP%, wage hours, and fuel litres for one week and shows the net. It saves nothing.
+
 ### Staff hours read
 
 The portal page is `/portal/hours` (Monday–Sunday week, Brisbane). The box can read the same week without a browser session:
@@ -505,4 +517,4 @@ python3 tools/seed_portal.py
 python3 server.py
 ```
 
-Then open http://localhost:8787/portal. Sample fixtures live in `tools/fixtures/`. Tests: `python3 -m unittest tools.test_portal`.
+Then open http://localhost:8787/portal. Sample fixtures live in `tools/fixtures/`. Tests: `python3 -m unittest tools.test_portal tools.test_hospo`.

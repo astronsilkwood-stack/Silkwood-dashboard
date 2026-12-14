@@ -78,14 +78,20 @@ NAV = [
     ("/portal/till-prices", "Till price changes", "till"),
     ("/portal/departments", "Departments & products", "departments"),
     ("/portal/kitchen", "Kitchen", "kitchen"),
+    ("/portal/recipes", "Menu costing", "recipes"),
     ("/portal/pnl", "Profit & Loss", "pnl"),
+    ("/portal/week", "Weekly result", "week"),
+    ("/portal/targets", "Targets", "targets"),
+    ("/portal/explorer", "What-if", "explorer"),
     ("/portal/purchases", "Purchases", "purchases"),
+    ("/portal/cogs", "COGS by supplier", "cogs"),
     ("/portal/dips", "Pumps & dips", "dips"),
     ("/portal/shifts", "Shift balancing", "shifts"),
     ("/portal/commission", "Commission", "commission"),
     ("/portal/fuel", "Fuel commission", "fuel"),
     ("/portal/invoices", "Invoices", "invoices"),
     ("/portal/hours", "Staff hours", "hours"),
+    ("/portal/labour", "Labour", "labour"),
     ("/portal/notes", "Data notes", "notes"),
 ]
 REDIRECT_OK = {href for href, _label, _key in NAV} | {"/portal/login", "/portal/password"}
@@ -154,7 +160,7 @@ CREATE TABLE IF NOT EXISTS portal_people(
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS portal_roster(
   id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, work_date TEXT NOT NULL, start_time TEXT NOT NULL,
-  finish_time TEXT NOT NULL, break_minutes INTEGER NOT NULL, notes TEXT, hours REAL NOT NULL,
+  finish_time TEXT NOT NULL, break_minutes INTEGER NOT NULL, notes TEXT, area TEXT, hours REAL NOT NULL,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, created_by TEXT NOT NULL, updated_by TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_portal_roster_date ON portal_roster(work_date);
 CREATE TABLE IF NOT EXISTS portal_roster_audit(
@@ -262,6 +268,27 @@ CREATE TABLE IF NOT EXISTS portal_pnl_adjustments(
   created_by TEXT NOT NULL, updated_by TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_portal_pnl_adj_seed ON portal_pnl_adjustments(seed_key);
 CREATE INDEX IF NOT EXISTS ix_portal_pnl_adj_month ON portal_pnl_adjustments(month, sort_order, id);
+-- Owner targets. A later effective_from replaces the earlier one from that date.
+-- Nightly ingest does not write this table.
+CREATE TABLE IF NOT EXISTS portal_targets(
+  scope TEXT NOT NULL, metric TEXT NOT NULL, effective_from TEXT NOT NULL, amount REAL NOT NULL,
+  updated_at TEXT NOT NULL, updated_by TEXT NOT NULL,
+  PRIMARY KEY(scope, metric, effective_from));
+-- Planned hours for one area on one day. Not a named shift. Nightly ingest does not write this.
+CREATE TABLE IF NOT EXISTS portal_area_roster(
+  work_date TEXT NOT NULL, area TEXT NOT NULL, hours REAL NOT NULL,
+  updated_at TEXT NOT NULL, updated_by TEXT NOT NULL,
+  PRIMARY KEY(work_date, area));
+-- Recipe cards typed by the owner. active=0 hides a removed card. Nightly ingest does not write these.
+CREATE TABLE IF NOT EXISTS portal_recipes(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, sell_inc REAL, gst INTEGER NOT NULL DEFAULT 1,
+  target_gp REAL NOT NULL DEFAULT 0.45, round_cents INTEGER NOT NULL DEFAULT 10, plu TEXT, notes TEXT,
+  active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS portal_recipe_lines(
+  id INTEGER PRIMARY KEY, recipe_id INTEGER NOT NULL, sort_order INTEGER NOT NULL,
+  ingredient TEXT NOT NULL, code TEXT, qty REAL NOT NULL, unit_label TEXT NOT NULL,
+  unit_cost_ex REAL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_portal_recipe_lines ON portal_recipe_lines(recipe_id, sort_order);
 """
 
 
@@ -288,6 +315,11 @@ def compare():
 def pnl():
     import portal_pnl
     return portal_pnl
+
+
+def hospo():
+    import portal_hospo
+    return portal_hospo
 
 
 def chat():
@@ -1998,6 +2030,7 @@ def shift_snapshot(row, name):
     return {
         "staff": name, "date": row["work_date"], "start": row["start_time"], "finish": row["finish_time"],
         "break": row["break_minutes"], "notes": row["notes"] or "", "hours": row["hours"],
+        "area": row.get("area") or "",
     }
 
 
@@ -2038,6 +2071,7 @@ def week_payload(c, monday):
         bucket["shifts"].append({
             "id": shift["id"], "date": shift["work_date"], "start": shift["start_time"], "finish": shift["finish_time"],
             "breakMinutes": shift["break_minutes"], "hours": shift["hours"], "notes": shift["notes"] or "",
+            "area": shift.get("area") or "",
             "updatedAt": shift["updated_at"], "updatedBy": shift["updated_by"],
         })
         bucket["dailyHours"][shift["work_date"]] = round(bucket["dailyHours"].get(shift["work_date"], 0) + shift["hours"], 2)
@@ -2065,7 +2099,7 @@ def hours_csv(payload):
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf)
-    writer.writerow(["Staff", "Date", "Weekday", "Start", "Finish", "Unpaid break (minutes)", "Hours", "Notes", "Weekend", "Public holiday"])
+    writer.writerow(["Staff", "Date", "Weekday", "Start", "Finish", "Unpaid break (minutes)", "Hours", "Notes", "Weekend", "Public holiday", "Area"])
     day_info = {d["date"]: d for d in payload["days"]}
     for person in payload["people"]:
         for shift in person["shifts"]:
@@ -2074,6 +2108,7 @@ def hours_csv(payload):
                 csv_cell(person["name"]), shift["date"], info.get("weekday", ""), shift["start"], shift["finish"],
                 shift["breakMinutes"], f"{shift['hours']:.2f}", csv_cell(shift["notes"]),
                 "yes" if info.get("weekend") else "no", csv_cell(info.get("publicHoliday") or ""),
+                csv_cell({"kitchen": "Kitchen", "shop": "Shop / site"}.get(shift.get("area") or "", "")),
             ])
     return buf.getvalue().encode("utf-8")
 
@@ -2426,6 +2461,7 @@ def layout(title, active, body, user, when, query=None):
             ("daily", "Daily", "/portal/day", ("period", "from", "to"), ()),
             ("online", "Online", "/portal/online", ("period", "from", "to"), ()),
             ("kitchen", "Kitchen", "/portal/kitchen", ("period", "from", "to"), ()),
+            ("recipes", "Menu costing", "/portal/recipes", (), ()),
             ("departments", "Departments", "/portal/departments", ("period", "from", "to"), ()),
             ("exceptions", "Till exceptions", "/portal/exceptions", ("period", "from", "to"), ()),
         )),
@@ -2434,6 +2470,7 @@ def layout(title, active, body, user, when, query=None):
             ("purchase-category", "By category", "/portal/purchases", purchase_keep + ("category",), (("view", "category"),)),
             ("purchase-vs", "Sales vs purchases", "/portal/purchases", purchase_keep, (("view", "vs"),)),
             ("invoices", "Invoices", "/portal/invoices", ("supplier", "list"), ()),
+            ("cogs", "COGS by week", "/portal/cogs", (), ()),
         )),
         ("Stock", "stock", "/portal/stock", (
             ("stock", "On hand", "/portal/stock", (), ()),
@@ -2448,10 +2485,14 @@ def layout(title, active, body, user, when, query=None):
         )),
         ("Staff", "hours", "/portal/hours", (
             ("hours", "Staff hours", "/portal/hours", (), ()),
+            ("labour", "Labour", "/portal/labour", (), ()),
             ("shifts", "Shift balancing", "/portal/shifts", (), ()),
         )),
         ("P&L", "pnl", "/portal/pnl", (
             ("pnl", "Profit & Loss", "/portal/pnl", (), ()),
+            ("week", "Weekly", "/portal/week", (), ()),
+            ("targets", "Targets", "/portal/targets", (), ()),
+            ("explorer", "What-if", "/portal/explorer", (), ()),
         )),
         ("Notes", "notes", "/portal/notes", (
             ("notes", "Notes", "/portal/notes", (), ()),
@@ -3114,6 +3155,7 @@ def page_overview(c, query):
         )
     return f"""<div class="ph"><h1>Sales overview</h1>{through_line(through)}<p>{h(caption)}. Figures are the loaded trading days, with no zero filled in for a missing day. Australia/Brisbane. Completed days come from the nightly file. Today so far is the hourly till total until that file replaces the day. {h(sales_note)}</p></div>
 {todayfeed().card(c)}
+{hospo().home_section(c)}
 {daypage().glance(c)}
 {error}{period_controls('/portal', active, start, end)}
 {parity().override_note(deltas)}{callout}
@@ -5409,7 +5451,8 @@ def page_hours(c, user, query, error=""):
     for person in payload["people"]:
         for shift in person["shifts"]:
             cost_text = _shift_cost_text(wage_by_id[person["id"]]["shifts"].get(shift["id"]))
-            shift_forms.append(f"""<details class="shift"><summary>{h(person['name'])} · {h(fmt_date(shift['date']))} · {h(shift['start'])}–{h(shift['finish'])} · {h(hours_text(shift['hours']))} h · {h(cost_text)}</summary>
+            area_name = {"kitchen": "Kitchen", "shop": "Shop / site"}.get(shift.get("area") or "", "Area not set")
+            shift_forms.append(f"""<details class="shift"><summary>{h(person['name'])} · {h(fmt_date(shift['date']))} · {h(shift['start'])}–{h(shift['finish'])} · {h(hours_text(shift['hours']))} h · {h(area_name)} · {h(cost_text)}</summary>
 <form method="post" action="/portal/hours">
 <input type="hidden" name="csrf" value="{h(user['csrf'])}"><input type="hidden" name="week" value="{h(monday.isoformat())}">
 <input type="hidden" name="action" value="save_shift"><input type="hidden" name="shift_id" value="{shift['id']}">
@@ -5419,6 +5462,7 @@ def page_hours(c, user, query, error=""):
 <label class="f">Start<input type="time" name="start_time" value="{h(shift['start'])}" required></label>
 <label class="f">Finish<input type="time" name="finish_time" value="{h(shift['finish'])}" required></label>
 <label class="f">Unpaid break (minutes)<input type="number" name="break_minutes" min="0" max="600" value="{shift['breakMinutes']}" required></label>
+{hospo().area_select(shift.get("area") or "")}
 </div>
 <label class="f">Notes<input name="notes" maxlength="500" value="{h(shift['notes'])}"></label>
 <button class="btn" type="submit">Save changes</button>
@@ -5448,7 +5492,7 @@ def page_hours(c, user, query, error=""):
     ok_html = f'<p class="oknote">{h(ok)}</p>' if ok else ""
     return f"""<div class="ph"><h1>Staff hours</h1>
 <p>Week of Monday {h(fmt_date(monday.isoformat()))} to Sunday {h(fmt_date(week_end.isoformat()))}, Australia/Brisbane. A shift that finishes after midnight counts on the day it started, and the pay rate follows that day. Weekend days and Queensland public holidays are marked. The Brisbane show holiday is not included.</p>
-<p class="help">Employee hours are for the pay run. The CSV download and the staff-hours feed include those hours only. Contract entries and pay rates are not in them. Tap a name in the pay run, or a contract name, to open that person's date, hours, rate, and cost for this week. This page does not send hours to Xero or pay anyone. Astron still approves and posts every pay run.</p></div>
+<p class="help">Employee hours are for the pay run. The CSV download and the staff-hours feed include those hours only. Contract entries and pay rates are not in them. Set Kitchen or Shop / site on a shift when the labour page should split back of house from front of house. Tap a name in the pay run, or a contract name, to open that person's date, hours, rate, and cost for this week. This page does not send hours to Xero or pay anyone. Astron still approves and posts every pay run.</p></div>
 {alert}{ok_html}
 <div class="weekbar"><a class="btn ghost sm" href="/portal/hours?week={prev_w}">Previous week</a>
 <form method="get" action="/portal/hours"><label class="f">Week of<input type="date" name="week" value="{h(monday.isoformat())}"></label><button class="btn sm" type="submit">Show</button></form>
@@ -5466,7 +5510,8 @@ def page_hours(c, user, query, error=""):
 <label class="f">Date<input type="date" name="work_date" value="{h(monday.isoformat())}" required></label>
 <label class="f">Start<input type="time" name="start_time" required></label>
 <label class="f">Finish<input type="time" name="finish_time" required></label>
-<label class="f">Unpaid break (minutes)<input type="number" name="break_minutes" min="0" max="600" value="0" required></label></div>
+<label class="f">Unpaid break (minutes)<input type="number" name="break_minutes" min="0" max="600" value="0" required></label>
+{hospo().area_select("")}</div>
 <label class="f">Notes<input name="notes" maxlength="500"></label>
 <button class="btn" type="submit">Add shift</button></form></section>
 <section class="card"><h2>Shifts this week</h2>{''.join(shift_forms) or '<p class="empty">No shifts this week.</p>'}</section>
@@ -5530,7 +5575,7 @@ def describe_audit(row):
         a = after or {}
         return f"added {a.get('staff', '')} {a.get('date', '')} {a.get('start', '')}–{a.get('finish', '')} ({hours_text(a.get('hours'))} h)"
     bits = []
-    labels = {"staff": "staff", "date": "date", "start": "start", "finish": "finish", "break": "break", "notes": "notes", "hours": "hours"}
+    labels = {"staff": "staff", "date": "date", "start": "start", "finish": "finish", "break": "break", "notes": "notes", "hours": "hours", "area": "area"}
     for key, label in labels.items():
         if (before or {}).get(key) != (after or {}).get(key):
             bits.append(f"{label} {(before or {}).get(key)} → {(after or {}).get(key)}")
@@ -5676,6 +5721,18 @@ def handle_get(handler, parsed):
             html = layout("Daily summary", "daily", daypage().page(c, query), user, _srv().now(), query)
         elif path == "/portal/hours":
             html = layout("Staff hours", "hours", page_hours(c, user, query), user, _srv().now(), query)
+        elif path == "/portal/week":
+            html = layout("Weekly result", "week", hospo().page_week(c, query), user, _srv().now(), query)
+        elif path == "/portal/targets":
+            html = layout("Targets", "targets", hospo().page_targets(c, user, query), user, _srv().now(), query)
+        elif path == "/portal/cogs":
+            html = layout("COGS by supplier", "cogs", hospo().page_cogs(c, query), user, _srv().now(), query)
+        elif path == "/portal/labour":
+            html = layout("Labour", "labour", hospo().page_labour(c, user, query), user, _srv().now(), query)
+        elif path == "/portal/recipes":
+            html = layout("Menu costing", "recipes", hospo().page_recipes(c, user, query), user, _srv().now(), query)
+        elif path == "/portal/explorer":
+            html = layout("What-if", "explorer", hospo().page_explorer(c, query), user, _srv().now(), query)
         elif path == "/portal/password":
             html = layout("Change password", "", password_page(user, ok=query.get("ok") == "1"), user, _srv().now(), query)
         elif path == "/portal/hours.csv":
@@ -5942,6 +5999,8 @@ def handle_post(handler):
         return handle_invoices_post(handler, user, form)
     if path == "/portal/purchases":
         return handle_purchases_post(handler, user, form)
+    if hospo().handle_post(handler, user, form, path):
+        return
     handler.send(404, {"error": "not found"})
 
 
@@ -6227,8 +6286,12 @@ def handle_hours_post(handler, user, form):
             notes = (form.get("notes") or "").strip()[:500]
             try:
                 reject_sensitive(notes, "notes")
-            except ValueError:
-                _hours_error(handler, c, user, week, "Notes cannot include card or bank numbers.")
+                area = hospo().clean_area(form.get("area"))
+            except ValueError as ex:
+                text = str(ex)
+                if "card" in text or "bank" in text:
+                    text = "Notes cannot include card or bank numbers."
+                _hours_error(handler, c, user, week, text)
                 return
             if form.get("shift_id"):
                 current = one(c.execute("SELECT * FROM portal_roster WHERE id=?", (form_id(form.get("shift_id")),)))
@@ -6238,21 +6301,21 @@ def handle_hours_post(handler, user, form):
                 old_name = one(c.execute("SELECT name FROM portal_people WHERE id=?", (current["person_id"],)))
                 before = shift_snapshot(current, old_name["name"] if old_name else "")
                 c.execute(
-                    """UPDATE portal_roster SET person_id=?, work_date=?, start_time=?, finish_time=?, break_minutes=?, notes=?, hours=?, updated_at=?, updated_by=? WHERE id=?""",
-                    (person["id"], work_date, form.get("start_time"), form.get("finish_time"), int(break_raw), notes, hours, stamp(), actor, current["id"]),
+                    """UPDATE portal_roster SET person_id=?, work_date=?, start_time=?, finish_time=?, break_minutes=?, notes=?, area=?, hours=?, updated_at=?, updated_by=? WHERE id=?""",
+                    (person["id"], work_date, form.get("start_time"), form.get("finish_time"), int(break_raw), notes, area or None, hours, stamp(), actor, current["id"]),
                 )
                 after_row = dict(current)
                 after_row.update({"person_id": person["id"], "work_date": work_date, "start_time": form.get("start_time"),
-                                  "finish_time": form.get("finish_time"), "break_minutes": int(break_raw), "notes": notes, "hours": hours})
+                                  "finish_time": form.get("finish_time"), "break_minutes": int(break_raw), "notes": notes, "area": area, "hours": hours})
                 audit(c, actor, "edit_shift", person["id"], current["id"], before, shift_snapshot(after_row, person["name"]))
             else:
                 new_id = one(c.execute(
-                    """INSERT INTO portal_roster(person_id,work_date,start_time,finish_time,break_minutes,notes,hours,created_at,updated_at,created_by,updated_by)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
-                    (person["id"], work_date, form.get("start_time"), form.get("finish_time"), int(break_raw), notes, hours, stamp(), stamp(), actor, actor),
+                    """INSERT INTO portal_roster(person_id,work_date,start_time,finish_time,break_minutes,notes,area,hours,created_at,updated_at,created_by,updated_by)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+                    (person["id"], work_date, form.get("start_time"), form.get("finish_time"), int(break_raw), notes, area or None, hours, stamp(), stamp(), actor, actor),
                 ))["id"]
                 snapshot = {"staff": person["name"], "date": work_date, "start": form.get("start_time"), "finish": form.get("finish_time"),
-                            "break": int(break_raw), "notes": notes, "hours": hours}
+                            "break": int(break_raw), "notes": notes, "hours": hours, "area": area}
                 audit(c, actor, "add_shift", person["id"], new_id, None, snapshot)
         elif action == "delete_shift":
             current = one(c.execute(
@@ -6505,6 +6568,21 @@ def ensure_bill_columns(c):
             c.execute(f"ALTER TABLE portal_bills ADD COLUMN {name} {kind}")
 
 
+def ensure_roster_area(c):
+    """Older databases stored shifts with no kitchen or shop area."""
+    if _srv().PG:
+        found = {
+            row["column_name"]
+            for row in c.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='portal_roster'"
+            ).fetchall()
+        }
+    else:
+        found = {row["name"] for row in c.execute("PRAGMA table_info(portal_roster)").fetchall()}
+    if "area" not in found:
+        c.execute("ALTER TABLE portal_roster ADD COLUMN area TEXT")
+
+
 def ensure_invoice_columns(c):
     """Older databases were created before paid_date and amount existed."""
     wanted = (("paid_date", "TEXT"), ("amount", "REAL"), ("xero_invoice_id", "TEXT"))
@@ -6530,6 +6608,7 @@ def install():
         ensure_invoice_columns(c)
         ensure_bill_columns(c)
         ensure_online_order_columns(c)
+        ensure_roster_area(c)
         compare().seed(c)
         pnl().seed(c)
         c.commit()
