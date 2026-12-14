@@ -96,6 +96,78 @@
     });
   });
 
+  var explorer = document.getElementById("explorer");
+  if (explorer) {
+    function cents(value) { return Math.round(Number(value) * 100) / 100; }
+    function read(name, fallback) {
+      var el = explorer.querySelector('[name="' + name + '"]');
+      if (!el || el.value === "") return fallback;
+      var number = Number(el.value);
+      return isFinite(number) ? number : fallback;
+    }
+    function attr(name) {
+      var raw = explorer.getAttribute(name);
+      if (raw === null || raw === "") return null;
+      var number = Number(raw);
+      return isFinite(number) ? number : null;
+    }
+    function money(value) {
+      if (value === null || !isFinite(value)) return "—";
+      var sign = value < 0 ? "-" : "";
+      return sign + "$" + Math.abs(value).toLocaleString("en-AU", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    }
+    function put(id, value) {
+      var el = document.getElementById(id);
+      if (el) el.textContent = value;
+    }
+    function paintExplorer() {
+      var base = {
+        fuel: attr("data-fuel") || 0,
+        shop: attr("data-shop") || 0,
+        kitchen: attr("data-kitchen") || 0,
+        online: attr("data-online"),
+        cogs: attr("data-cogs") || 0,
+        wages: attr("data-wages"),
+        hours: attr("data-hours") || 0,
+        other: attr("data-other") || 0,
+        litres: attr("data-litres") || 0
+      };
+      var volume = read("volume", 100) / 100;
+      var price = read("price", 100) / 100;
+      var gpEl = explorer.querySelector('[name="gp"]');
+      var gpRaw = gpEl ? gpEl.value : "";
+      var hours = read("hours", base.hours);
+      var litres = read("litres", base.litres);
+      var fuel = base.litres ? cents(base.fuel * (litres / base.litres)) : cents(base.fuel);
+      var shop = cents(base.shop * volume * price);
+      var kitchen = cents(base.kitchen * volume * price);
+      var online = base.online === null ? null : cents(base.online * volume * price);
+      var cogs = gpRaw === "" ? cents(base.cogs * volume) : cents(shop * (1 - Number(gpRaw) / 100));
+      var wages = base.wages === null ? null : (base.hours ? cents(base.wages * (hours / base.hours)) : cents(base.wages));
+      var sales = cents(fuel + shop + (online || 0));
+      var net = wages === null ? null : cents(sales - cogs - wages - base.other);
+      put("explorer-fuel", money(fuel));
+      put("explorer-shop", money(shop));
+      put("explorer-kitchen", money(kitchen));
+      put("explorer-online", online === null ? "—" : money(online));
+      put("explorer-sales", money(sales));
+      put("explorer-cogs", money(cogs));
+      put("explorer-wages", wages === null ? "—" : money(wages));
+      put("explorer-other", money(base.other));
+      var netEl = document.getElementById("explorer-net");
+      if (netEl) {
+        netEl.textContent = net === null ? "—" : money(net);
+        var baseNet = attr("data-net");
+        netEl.className = "";
+        if (net !== null && baseNet !== null) {
+          if (net > baseNet) netEl.className = "ahead";
+          else if (net < baseNet) netEl.className = "behind";
+        }
+      }
+    }
+    explorer.addEventListener("input", paintExplorer);
+  }
+
   var panel = document.getElementById("help-panel");
   var openBtn = document.getElementById("help-open");
   var closeBtn = document.getElementById("help-close");

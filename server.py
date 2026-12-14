@@ -1283,10 +1283,11 @@ class H(BaseHTTPRequestHandler):
             self.send_header("X-Robots-Tag", "noindex"); self.end_headers(); self.wfile.write(bytes(r["data"])); return
         if u.path == "/sw.js":  # served from root so its scope covers the whole app
             return self.send(200, (ROOT / "static" / "sw.js").read_bytes(), "text/javascript; charset=utf-8")
-        m = re.fullmatch(r"/static/([a-z0-9-]+\.(png|webmanifest|js|css))", u.path)
+        m = re.fullmatch(r"/static/([a-z0-9-]+\.(png|webmanifest|js|css|woff2))", u.path)
         if m and (ROOT / "static" / m.group(1)).is_file():
-            ct = {"png": "image/png", "webmanifest": "application/manifest+json", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}[m.group(2)]
-            return self.send(200, (ROOT / "static" / m.group(1)).read_bytes(), ct)
+            ct = {"png": "image/png", "webmanifest": "application/manifest+json", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8", "woff2": "font/woff2"}[m.group(2)]
+            cache = "public, max-age=604800" if m.group(2) == "woff2" else None
+            return self.send(200, (ROOT / "static" / m.group(1)).read_bytes(), ct, cache=cache)
         if u.path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/favicon.ico"):
             return self.send(200, (ROOT / "static" / ("icon-192.png" if u.path == "/favicon.ico" else "apple-touch-icon.png")).read_bytes(), "image/png")
         if not self.authed(): return self.send(401, {"error": "staff PIN required", "pin": True})

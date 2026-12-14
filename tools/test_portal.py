@@ -23,6 +23,7 @@ ORIGINAL_HASH = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1).ha
 os.environ["PORTAL_ADMIN_PASSWORD_HASH"] = ORIGINAL_HASH
 import server
 import portal
+import portal_hospo
 
 FIXED = datetime(2026, 11, 11, 15, 0, tzinfo=server.TZ)
 server.now = lambda: FIXED
@@ -138,7 +139,8 @@ class PortalTest(unittest.TestCase):
     def test_logged_out_pages_redirect_and_staff_routes_stay(self):
         for path in ("/portal", "/portal/day", "/portal/invoices", "/portal/hours", "/portal/purchases", "/portal/fuel", "/portal/dips", "/portal/hours.csv",
                      "/portal/products", "/portal/pricing", "/portal/till-prices", "/portal/departments", "/portal/kitchen",
-                     "/portal/shifts", "/portal/commission", "/portal/notes", "/portal/stock", "/portal/exceptions", "/portal/pnl"):
+                     "/portal/shifts", "/portal/commission", "/portal/notes", "/portal/stock", "/portal/exceptions", "/portal/pnl",
+                     "/portal/week", "/portal/targets", "/portal/cogs", "/portal/labour", "/portal/recipes", "/portal/explorer"):
             status, hdrs, body, _ = self.request("GET", path, headers={"X-Staff-Pin": "9999"})
             self.assertEqual(status, 302, path)
             self.assertEqual(hdrs.get("Location"), "/portal/login")
@@ -4307,6 +4309,229 @@ class PortalTest(unittest.TestCase):
             c.commit()
         finally:
             c.close()
+
+    def _clear_hospo(self):
+        c = server.db()
+        try:
+            c.execute("DELETE FROM portal_recipe_lines")
+            c.execute("DELETE FROM portal_recipes")
+            c.execute("DELETE FROM portal_targets")
+            c.execute("DELETE FROM portal_area_roster")
+            c.execute("DELETE FROM portal_sales_days WHERE date BETWEEN '2026-03-01' AND '2026-03-20'")
+            c.execute("DELETE FROM portal_commission_days WHERE date BETWEEN '2026-03-01' AND '2026-03-20'")
+            c.execute("DELETE FROM portal_bills WHERE bill_date BETWEEN '2026-03-01' AND '2026-03-20'")
+            c.commit()
+        finally:
+            c.close()
+
+    def test_owner_board_home_and_fonts(self):
+        self._clear_hospo()
+        self.login()
+        page = self.authed("GET", "/portal")[2].decode()
+        self.assertIn('id="home-board"', page)
+        self.assertIn('href="/portal/week"', page)
+        self.assertIn("Menu costing", page)
+        status, headers, body, _ = self.request("GET", "/portal/recipes", headers={"X-Staff-Pin": "9999"})
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/portal/login")
+        self.assertNotIn(b"Dish cost", body)
+        status, headers, body, _ = self.request("GET", "/static/outfit-400.woff2")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "font/woff2")
+        self.assertTrue(body.startswith(b"wOF2"))
+        css = self.request("GET", "/static/portal.css")[2]
+        self.assertIn(b"Fraunces", css)
+
+    def test_weekly_result_separates_commission_shop_and_kitchen(self):
+        self._clear_hospo()
+        self.login()
+        c = server.db()
+        try:
+            c.execute(
+                """INSERT INTO portal_sales_days(date,total,shop,fuel,gp,gp_pct,coverage,missing,products,covered_ex,source_as_of)
+                   VALUES('2026-03-02',1000,400,600,150,0.5,1,0,1,300,'2026-03-02')"""
+            )
+            c.execute(
+                """INSERT INTO portal_commission_days(date,amount,status,ulp_l,diesel_l,pulp_l,litres,sales_inc,source_as_of)
+                   VALUES('2026-03-02',80,'Reported',100,900,0,1000,600,'2026-03-02')"""
+            )
+            meta = portal.meta_get(c, "sales")
+            kitchen = meta.get("kitchen") if isinstance(meta.get("kitchen"), dict) else {}
+            days = [row for row in (kitchen.get("days") or []) if not (isinstance(row, list) and row and row[0] == "2026-03-02")]
+            days.append(["2026-03-02", 110])
+            kitchen["days"] = days
+            meta["kitchen"] = kitchen
+            portal.meta_set(c, "sales", meta)
+            c.execute(
+                """INSERT INTO portal_bills(bill_key,supplier,invoice_no,bill_date,ex_gst,inc_gst,status,source_as_of)
+                   VALUES('bidfood-test','Bidfood','T1','2026-03-03',100,110,'A','2026-03-03'),
+                          ('telstra-test','Telstra','T2','2026-03-04',20,22,'A','2026-03-04')"""
+            )
+            c.commit()
+        finally:
+            c.close()
+        page = self.authed("GET", "/portal/week?week=2026-03-02")[2].decode()
+        self.assertIn('id="week-pnl"', page)
+        self.assertIn('id="pnl-fuel"', page)
+        self.assertIn('id="pnl-kitchen"', page)
+        self.assertIn("$80.00", page)
+        self.assertIn("Pump fuel sales were $600.00", page)
+        c = server.db()
+        try:
+            statement = portal_hospo.week_statement(c, date(2026, 3, 2))
+        finally:
+            c.close()
+        self.assertEqual(statement["fuel_comm"], Decimal("80.00"))
+        self.assertEqual(statement["kitchen_inc"], Decimal("110"))
+        self.assertEqual(statement["cogs"], Decimal("100.00"))
+        self.assertEqual(statement["other_bills"], Decimal("20.00"))
+
+    def test_targets_save_and_remove(self):
+        self._clear_hospo()
+        self.login()
+        page = self.authed("GET", "/portal/targets")[2].decode()
+        form = (
+            f"csrf={self.csrf_from(page)}&action=save&effective_from=2026-03-01"
+            "&week_shop_sales=5000&week_wage_pct=25"
+        )
+        status, headers, _, _ = self.authed("POST", "/portal/targets", form)
+        self.assertEqual(status, 302)
+        self.assertTrue(headers.get("Location", "").startswith("/portal/targets"))
+        saved = self.authed("GET", headers["Location"])[2].decode()
+        self.assertIn("Targets saved", saved)
+        self.assertIn("5000", saved.replace(",", ""))
+        c = server.db()
+        try:
+            amount = portal.one(c.execute(
+                "SELECT amount FROM portal_targets WHERE scope='week' AND metric='shop_sales'"
+            ))["amount"]
+        finally:
+            c.close()
+        self.assertEqual(amount, 5000)
+        clear = self.authed("GET", "/portal/targets")[2].decode()
+        status, _, _, _ = self.authed(
+            "POST", "/portal/targets",
+            f"csrf={self.csrf_from(clear)}&action=clear&scope=week&metric=shop_sales&effective_from=2026-03-01",
+        )
+        self.assertEqual(status, 302)
+        c = server.db()
+        try:
+            left = portal.one(c.execute(
+                "SELECT amount FROM portal_targets WHERE scope='week' AND metric='shop_sales'"
+            ))
+        finally:
+            c.close()
+        self.assertIsNone(left)
+
+    def test_recipe_rounds_the_menu_price_up(self):
+        self._clear_hospo()
+        self.login()
+        page = self.authed("GET", "/portal/recipes?new=1")[2].decode()
+        fields = urlencode({
+            "csrf": self.csrf_from(page),
+            "action": "save_recipe",
+            "name": "Bacon and egg muffin",
+            "sell_inc": "6.50",
+            "gst": "1",
+            "target_gp": "45",
+            "round_cents": "5",
+            "ing_0": "Muffin",
+            "qty_0": "1",
+            "unit_0": "each",
+            "cost_0": "1.03",
+            "ing_1": "Egg",
+            "qty_1": "1",
+            "unit_1": "each",
+            "cost_1": "0.40",
+        })
+        status, headers, body, _ = self.authed("POST", "/portal/recipes", fields)
+        self.assertEqual(status, 302, body[:400])
+        card = self.authed("GET", headers["Location"])[2].decode()
+        self.assertIn('id="recipe-card"', card)
+        self.assertIn("$1.43", card)
+        price = portal_hospo.suggest_price(Decimal("1.43"), Decimal("0.45"), True, 5)
+        self.assertIn(portal.money(price), card)
+        self.assertGreaterEqual(portal_hospo.gp_ratio(price, Decimal("1.43"), True), Decimal("0.45"))
+
+    def test_labour_roster_against_kitchen_hours(self):
+        self._clear_hospo()
+        self.login()
+        page = self.authed("GET", "/portal/hours?week=2026-03-02")[2].decode()
+        status, _, body, _ = self.authed("POST", "/portal/hours", urlencode({
+            "csrf": self.csrf_from(page), "action": "add_staff", "week": "2026-03-02", "name": "Casey",
+        }))
+        self.assertEqual(status, 302, body[:300])
+        c = server.db()
+        try:
+            person = portal.one(c.execute("SELECT id FROM portal_people WHERE name='Casey'"))
+        finally:
+            c.close()
+        page = self.authed("GET", "/portal/hours?week=2026-03-02")[2].decode()
+        status, _, body, _ = self.authed("POST", "/portal/hours", urlencode({
+            "csrf": self.csrf_from(page), "action": "save_shift", "week": "2026-03-02",
+            "person_id": person["id"], "work_date": "2026-03-02", "start_time": "06:00",
+            "finish_time": "14:00", "break_minutes": "0", "area": "kitchen",
+        }))
+        self.assertEqual(status, 302, body[:300])
+        labour = self.authed("GET", "/portal/labour?week=2026-03-02")[2].decode()
+        status, _, body, _ = self.authed("POST", "/portal/labour", urlencode({
+            "csrf": self.csrf_from(labour), "action": "save_roster", "week": "2026-03-02",
+            "roster_kitchen_2026-03-02": "6", "roster_shop_2026-03-02": "4",
+        }))
+        self.assertEqual(status, 302, body[:300])
+        shown = self.authed("GET", "/portal/labour?week=2026-03-02")[2].decode()
+        self.assertIn('id="labour-kitchen"', shown)
+        self.assertIn("Over", shown)
+        c = server.db()
+        try:
+            row = portal.one(c.execute("SELECT hours, area FROM portal_roster WHERE work_date='2026-03-02'"))
+            plan = portal.one(c.execute(
+                "SELECT hours FROM portal_area_roster WHERE work_date='2026-03-02' AND area='kitchen'"
+            ))
+        finally:
+            c.close()
+        self.assertEqual(row["area"], "kitchen")
+        self.assertEqual(row["hours"], 8)
+        self.assertEqual(plan["hours"], 6)
+
+    def test_cogs_marks_a_supplier_increase(self):
+        self._clear_hospo()
+        self.login()
+        c = server.db()
+        try:
+            c.execute(
+                """INSERT INTO portal_bills(bill_key,supplier,invoice_no,bill_date,ex_gst,inc_gst,status,source_as_of)
+                   VALUES('cogs-a','Bidfood','A','2026-03-03',50,55,'A','2026-03-03'),
+                          ('cogs-b','Bidfood','B','2026-03-10',200,220,'A','2026-03-10')"""
+            )
+            c.commit()
+        finally:
+            c.close()
+        page = self.authed("GET", "/portal/cogs?week=2026-03-09")[2].decode()
+        self.assertIn('id="cogs-suppliers"', page)
+        self.assertIn("Bidfood", page)
+        self.assertIn("Up", page)
+        self.assertIn("$200.00", page)
+
+    def test_what_if_doubles_fuel_commission_with_litres(self):
+        self._clear_hospo()
+        self.login()
+        c = server.db()
+        try:
+            c.execute(
+                """INSERT INTO portal_sales_days(date,total,shop,fuel,gp,gp_pct,coverage,missing,products,covered_ex,source_as_of)
+                   VALUES('2026-03-02',1000,400,600,150,0.5,1,0,1,300,'2026-03-02')"""
+            )
+            c.execute(
+                """INSERT INTO portal_commission_days(date,amount,status,litres,source_as_of)
+                   VALUES('2026-03-02',80,'Reported',1000,'2026-03-02')"""
+            )
+            c.commit()
+        finally:
+            c.close()
+        page = self.authed("GET", "/portal/explorer?week=2026-03-02&volume=100&price=100&hours=0&litres=2000")[2].decode()
+        self.assertIn('id="explorer-net"', page)
+        self.assertIn("$160.00", page)
 
     def tearDown(self):
         # The barcode-map test is the only one that writes this dataset. Clearing it here
