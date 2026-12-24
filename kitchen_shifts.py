@@ -96,7 +96,7 @@ MID_TASKS = [
     ("kabana", "Cheese kabana"),
     ("sausage_rolls", "Sausage rolls"),
     ("crunchy", "Crunchy chicken buckets"),
-    ("dim_sims", "Small dim sims look low today"),
+    ("dim_sims", "Small dim sims — check the hot box"),
     ("tidy", None),
     ("wipe_benches", "Wipe benches and prep area"),
     ("wipe_crumbs", "Wipe crumbs near fryers"),
@@ -248,7 +248,7 @@ def live_day_averages(c, weekday, before_iso):
             continue
         matched.append(row)
     matched = matched[-4:]
-    if not matched:
+    if len(matched) < 4:
         return None
     totals = {}
     crunchy = {"crunchy_drumsticks": 0.0, "crunchy_thighs": 0.0, "crunchy_wings": 0.0}
@@ -280,6 +280,113 @@ def live_day_averages(c, weekday, before_iso):
         "count": len(matched),
         "day": avg,
         "crunchy": crunchy_avg,
+    }
+
+
+def _dec_token(tok):
+    tok = str(tok or "")
+    if tok == "":
+        return 1.0
+    if tok.startswith("_"):
+        try:
+            return float(tok[1:])
+        except ValueError:
+            return None
+    sign = 1
+    if tok.startswith("-"):
+        sign = -1
+        tok = tok[1:]
+    try:
+        return float(sign * int(tok, 36))
+    except ValueError:
+        return None
+
+
+def _parse_product_daily(pack):
+    out = {}
+    for part in (pack or "").split(";"):
+        if not part or ":" not in part:
+            continue
+        idx, rest = part.split(":", 1)
+        try:
+            day_i = int(idx, 36)
+        except ValueError:
+            continue
+        fields = rest.split(",")
+        qty = _dec_token(fields[0] if fields else "")
+        if qty is None:
+            qty = 1.0
+        out[day_i] = qty
+    return out
+
+
+def _product_search(c):
+    try:
+        row = c.execute("SELECT payload FROM portal_blobs WHERE dataset=?", ("product-search",)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    raw = row["payload"] if hasattr(row, "keys") else row[0]
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def live_product_search_averages(c, weekday, before_iso):
+    """Last 4 same-weekday daily qtys from the product-search archive, if kitchen days are missing."""
+    data = _product_search(c)
+    if not data:
+        return None
+    dates = data.get("dates") if isinstance(data.get("dates"), list) else []
+    products = data.get("products") if isinstance(data.get("products"), list) else []
+    matched = []
+    for i, raw in enumerate(dates):
+        d = str(raw)
+        try:
+            wd = date.fromisoformat(d).weekday()
+        except ValueError:
+            continue
+        if wd == weekday and d < before_iso:
+            matched.append((i, d))
+    matched = matched[-4:]
+    if len(matched) < 4:
+        return None
+    totals = {}
+    crunchy = {"drumsticks": 0.0, "thighs": 0.0, "wings": 0.0}
+    for prod in products:
+        if not isinstance(prod, (list, tuple)) or len(prod) < 8:
+            continue
+        key = _map_item(prod[1])
+        if not key:
+            continue
+        daily = _parse_product_daily(prod[7])
+        n = _norm_name(prod[1])
+        for day_i, _d in matched:
+            qty = float(daily.get(day_i) or 0)
+            if key == "crunchy_wings" and "4 crunchy" in n:
+                qty *= 4
+            elif key == "crunchy_wings" and "8 crunchy" in n:
+                qty *= 8
+            if key.startswith("crunchy_"):
+                crunchy[key.replace("crunchy_", "")] = crunchy.get(key.replace("crunchy_", ""), 0.0) + qty
+            else:
+                totals[key] = totals.get(key, 0.0) + qty
+    n = 4.0
+    avg = {k: v / n for k, v in totals.items()}
+    crunchy_avg = {k: v / n for k, v in crunchy.items()}
+    if not any(crunchy_avg.values()):
+        crunchy_avg = None
+    if not avg and not crunchy_avg:
+        return None
+    return {
+        "days": [d for _i, d in matched],
+        "count": 4,
+        "day": avg,
+        "crunchy": crunchy_avg,
+        "source": "product-search",
     }
 
 
@@ -329,7 +436,7 @@ def prep_basis_for(c, day_iso):
     stored, fallback = _stored_weekday(d.weekday())
     items = {k: dict(v) for k, v in (stored.get("items") or {}).items()}
     crunchy = json.loads(json.dumps(stored.get("crunchy") or {}))
-    live = live_day_averages(c, d.weekday(), day_iso)
+    live = live_day_averages(c, d.weekday(), day_iso) or live_product_search_averages(c, d.weekday(), day_iso)
     source = {
         "kind": "sample_weekday_averages",
         "weekday": WEEKDAYS[d.weekday()],
@@ -340,9 +447,11 @@ def prep_basis_for(c, day_iso):
     if live and live["day"]:
         source["kind"] = "dashboard_daily_plus_sample_windows"
         source["live_days"] = live["days"]
+        source["fallback_weekday"] = False
+        src_name = "product-search archive" if live.get("source") == "product-search" else "kitchen item sales"
         source["note"] = (
-            "Day totals use the dashboard kitchen item sales for the last "
-            f"{live['count']} {WEEKDAYS[d.weekday()]}(s): {', '.join(live['days'])}. "
+            f"Day totals use the dashboard {src_name} for the last 4 {WEEKDAYS[d.weekday()]}s: "
+            f"{', '.join(live['days'])}. "
             "Afternoon restock still uses the sample 2 PM-to-close averages, because stored sales have no hour split."
         )
         for key, day_avg in live["day"].items():
@@ -359,8 +468,13 @@ def prep_basis_for(c, day_iso):
             crunchy["day"] = {k: live["crunchy"].get(k, 0) for k in ("drumsticks", "thighs", "wings")}
     elif fallback:
         source["note"] = (
-            f"No stored {WEEKDAYS[d.weekday()]} sample. Using the sample "
+            f"No last-4 {WEEKDAYS[d.weekday()]} kitchen sales on the dashboard. Using the sample "
             f"{'Thursday' if d.weekday() <= 3 else 'Friday'} window averages as the starting figures."
+        )
+    elif not live:
+        source["note"] = (
+            f"No last-4 {WEEKDAYS[d.weekday()]} kitchen sales on the dashboard. "
+            f"Using the sample {WEEKDAYS[d.weekday()]} window averages as the starting figures."
         )
     fish_day = sum(float((items.get(k) or {}).get("day") or 0) for k in ("crumbed_fish", "battered_fish", "fish_hot_box"))
     fish_aft = sum(float((items.get(k) or {}).get("aft") or 0) for k in ("crumbed_fish", "battered_fish", "fish_hot_box"))
@@ -432,16 +546,18 @@ def checklist_spec(c, day_iso, shift, sold=None):
                 return f"Sold so far today: {_qty_text(sold_map[key])} · usually ~{usual} more after 2 PM. {_gap_note()}"
             return f"Usually after 2 PM: ~{usual}. {_gap_note()}"
         dim_usual = _item(basis, "dim_sims", "b2")
+        dim_detail = f"Check the hot box. A normal {weekday} sells about {_qty_text(dim_usual)} by 2 PM."
         if "dim_sims" in sold_map:
+            sold_n = sold_map["dim_sims"]
             dim_detail = (
-                f"Sold so far today: {_qty_text(sold_map['dim_sims'])} vs ~{_qty_text(dim_usual)} "
-                f"on a normal {weekday} by 2 PM — check if ran out or not scanned."
+                f"Sold so far today: {_qty_text(sold_n)}. "
+                f"A normal {weekday} sells about {_qty_text(dim_usual)} by 2 PM."
             )
-        else:
-            dim_detail = (
-                f"A normal {weekday} sells about {_qty_text(dim_usual)} by 2 PM. "
-                "If the hot box looks low, check whether they ran out or were not scanned."
-            )
+            if dim_usual > 0 and sold_n < dim_usual * 0.5:
+                dim_detail = (
+                    f"Look low: sold so far today {_qty_text(sold_n)} vs ~{_qty_text(dim_usual)} "
+                    f"on a normal {weekday} by 2 PM — check if ran out or not scanned."
+                )
         details = {
             "fried_food": f"Usually after 2 PM: {_fried_bits(basis, 'aft')}. {_gap_note()}",
             "kebabs": sold_line("kebabs"),

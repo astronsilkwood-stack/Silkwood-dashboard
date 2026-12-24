@@ -98,7 +98,9 @@ dialog{border:0;border-radius:16px;padding:0;width:min(560px,94vw);max-height:90
 .ks-tile p{margin:0 auto;max-width:16em;color:var(--sl2);font-size:14px}
 .ks-daily{margin-top:12px;border:1px solid var(--bd);border-radius:18px;padding:16px 18px;background:#fff;display:flex;gap:12px;align-items:center;text-decoration:none;color:inherit}
 .ks-daily .sp{flex:1}.ks-daily b{display:block;font-size:18px}.ks-daily small{color:var(--sl)}
-.ks-prompt{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:80;max-width:480px;margin:0 auto;background:#fff;border-radius:22px;box-shadow:0 12px 40px rgba(15,23,42,.22);padding:20px 18px 12px}
+.ks-prompt{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:110;max-width:480px;margin:0 auto;background:#fff;border-radius:22px;box-shadow:0 12px 40px rgba(15,23,42,.22);padding:20px 18px 12px}
+body.ks-prompt-on .toast{top:calc(12px + env(safe-area-inset-top));bottom:auto;transform:translate(-50%,-20px)}
+body.ks-prompt-on .toast.on{transform:translate(-50%,0)}
 .ks-prompt h2{margin:0 0 8px;font-size:22px;line-height:1.25}
 .ks-prompt p{margin:0 0 14px;color:var(--sl2)}
 .ks-later{display:block;width:100%;margin-top:8px;background:none;border:0;text-decoration:underline;font-weight:600;min-height:44px;cursor:pointer}
@@ -291,8 +293,8 @@ async function ksSubmit(){if(!ksOpen||!ksSpec||ksBusy)return;const D=ksDraft(ksO
 function kitchenPromptUI(){const el=$('#ksPrompt');if(!el)return;
  const b=(S&&S.kitchen_shifts&&S.date===S.today)?S.kitchen_shifts.today:null;
  const p=b&&b.prompt;const show=area=='kitchen'&&page=='dashboard'&&!ksOpen&&ksTab=='today'&&S.date===S.today&&p&&Date.now()>=ksLaterUntil(S.today,p.shift)&&!S.locked;
- if(!show){el.hidden=true;el.innerHTML='';return}
- el.hidden=false;el.className='ks-prompt';
+ if(!show){el.hidden=true;el.innerHTML='';document.body.classList.remove('ks-prompt-on');return}
+ el.hidden=false;el.className='ks-prompt';document.body.classList.add('ks-prompt-on');
  el.innerHTML=`<h2>${esc(p.title)}</h2><p>${esc(p.body)}</p><button type="button" class="btn full keep" onclick="ksShow('${S.today}','${p.shift}')">${esc(p.button)}</button><button type="button" class="ks-later keep" onclick="ksLater('${p.shift}')">Later</button>`}
 function ksLater(shift){localStorage[ksLaterKey(S.today,shift)]=String(Date.now()+15*60*1000);kitchenPromptUI()}
 VIEWS.dashboard=()=>{if(area=='kitchen')return kitchenShiftBoard();

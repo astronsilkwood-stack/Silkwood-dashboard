@@ -30,6 +30,12 @@ class KitchenShiftTest(unittest.TestCase):
         try:
             kitchen_shifts.ensure_schema(c)
             c.execute("DELETE FROM kitchen_shift_checks")
+            try:
+                c.execute("DELETE FROM portal_meta WHERE k=?", ("sales",))
+                c.execute("DELETE FROM portal_sales_today")
+                c.execute("DELETE FROM portal_blobs WHERE dataset=?", ("product-search",))
+            except Exception:
+                pass
             c.commit()
         finally:
             c.close()
@@ -115,6 +121,71 @@ class KitchenShiftTest(unittest.TestCase):
         bacon = next(t for s in spec["sections"] for t in s["tasks"] if t["id"] == "bacon")
         self.assertIn("34", bacon["detail"])
         self.assertEqual(spec["source"]["kind"], "sample_weekday_averages")
+
+    def test_mid_dim_sim_label_is_neutral(self):
+        code, spec = kitchen_shifts.get_checklist(DAY, "mid")
+        self.assertEqual(code, 200)
+        task = next(t for s in spec["sections"] for t in s["tasks"] if t["id"] == "dim_sims")
+        self.assertEqual(task["label"], "Small dim sims — check the hot box")
+        self.assertNotIn("look low", task["label"].lower())
+        self.assertNotIn("look low", task["detail"].lower())
+
+    def test_mid_look_low_only_when_sold_well_below_usual(self):
+        c = server.db()
+        try:
+            c.execute(
+                "INSERT OR REPLACE INTO portal_sales_today(date, as_of, receipts, total_inc, shop_inc, fuel_inc, by_hour, top_items, tenders, received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (DAY, "2026-12-24T14:00:00+10:00", 10, 100, 80, 20, "[]",
+                 json.dumps([{"description": "Small dim sim", "qty": 3}]), "[]", "2026-12-24 14:00:00"),
+            )
+            c.commit()
+        finally:
+            c.close()
+        code, spec = kitchen_shifts.get_checklist(DAY, "mid")
+        self.assertEqual(code, 200)
+        task = next(t for s in spec["sections"] for t in s["tasks"] if t["id"] == "dim_sims")
+        self.assertEqual(task["label"], "Small dim sims — check the hot box")
+        self.assertIn("Look low", task["detail"])
+        c = server.db()
+        try:
+            c.execute(
+                "UPDATE portal_sales_today SET top_items=? WHERE date=?",
+                (json.dumps([{"description": "Small dim sim", "qty": 30}]), DAY),
+            )
+            c.commit()
+        finally:
+            c.close()
+        code, spec = kitchen_shifts.get_checklist(DAY, "mid")
+        task = next(t for s in spec["sections"] for t in s["tasks"] if t["id"] == "dim_sims")
+        self.assertNotIn("Look low", task["detail"])
+        self.assertIn("Sold so far today: 30", task["detail"])
+
+    def test_monday_uses_last_four_kitchen_sales_when_present(self):
+        sales = json.loads((ROOT / "tools" / "fixtures" / "sales.json").read_text())
+        c = server.db()
+        try:
+            c.execute("INSERT OR REPLACE INTO portal_meta(k,v) VALUES(?,?)", ("sales", json.dumps({"kitchen": sales["kitchen"]})))
+            c.commit()
+            basis = kitchen_shifts.prep_basis_for(c, "2026-12-21")  # Monday
+        finally:
+            c.close()
+        self.assertEqual(basis["source"]["kind"], "dashboard_daily_plus_sample_windows")
+        self.assertEqual(len(basis["source"]["live_days"]), 4)
+        self.assertTrue(all(kitchen_shifts.date.fromisoformat(d).weekday() == 0 for d in basis["source"]["live_days"]))
+        self.assertFalse(basis["source"]["fallback_weekday"])
+
+    def test_monday_falls_back_without_four_kitchen_days(self):
+        c = server.db()
+        try:
+            c.execute("DELETE FROM portal_meta WHERE k=?", ("sales",))
+            c.commit()
+            basis = kitchen_shifts.prep_basis_for(c, "2026-12-21")
+        finally:
+            c.close()
+        self.assertEqual(basis["source"]["kind"], "sample_weekday_averages")
+        self.assertTrue(basis["source"]["fallback_weekday"])
+        self.assertIn("Monday", basis["source"]["note"])
+        self.assertIn("Thursday", basis["source"]["note"])
 
     def payload(self, shift, staff="Ash"):
         ids = kitchen_shifts.TASK_IDS[shift]
