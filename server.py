@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 import portal
+import kitchen_shifts
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("SILKWOOD_DB", ROOT / "silkwood.db"))
@@ -83,7 +84,17 @@ STARTER_TASKS = [
     ("shop", "Clean toilets", "daily", "14:00"),
 ]
 
-def now(): return datetime.now(TZ)
+def now():
+    raw = os.environ.get("SILKWOOD_NOW", "").strip()
+    if raw:
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TZ)
+            return dt.astimezone(TZ)
+        except ValueError:
+            pass
+    return datetime.now(TZ)
 def today(): return now().date().isoformat()
 def _load_env():
     """Load .env.local then .env (Neon CLI writes these) without overriding real env vars."""
@@ -206,6 +217,7 @@ def _init_schema(c):
     except Exception:
         if PG: c.c.rollback()
     ensure_cold_items(c); c.commit()
+    kitchen_shifts.ensure_schema(c); c.commit()
     if not c.execute("SELECT 1 FROM items WHERE kind<>'cold' LIMIT 1").fetchone():
         for i, (k, n, t, ex) in enumerate(STARTERS):
             c.execute("INSERT INTO items(kind,name,type,example,sort) VALUES(?,?,?,?,?)", (k, n, t, ex, i))
@@ -280,8 +292,9 @@ def day_state(d, extras=True, conn=None):
             ex["hotbox"] = [dict(r) for r in c.execute("SELECT * FROM hotbox_items WHERE date=? OR (out_at IS NULL AND date<=?) ORDER BY time_in", (d, d))]
             ex["discards"] = [dict(r) for r in c.execute("SELECT * FROM discards WHERE date=? ORDER BY at", (d,))]
             ex["cold_items"] = [dict(r) for r in c.execute("SELECT * FROM cold_items WHERE date=? OR (out_at IS NULL AND date<=?) ORDER BY time_in", (d, d))]
-        return {**ex, "now": now().strftime("%Y-%m-%d %H:%M:%S"), "food_stages": FOOD_STAGES, "hotbox_max_h": HOTBOX_MAX_H, "pg": PG,"date": d, "today": today(), "items": items, "logs": logs, "tasks": tasks, "tanks": TANKS,
+        state = {**ex, "now": now().strftime("%Y-%m-%d %H:%M:%S"), "food_stages": FOOD_STAGES, "hotbox_max_h": HOTBOX_MAX_H, "pg": PG,"date": d, "today": today(), "items": items, "logs": logs, "tasks": tasks, "tanks": TANKS,
                 "rules": RULES, "locked": dict(lock) if lock else None, "shifts": shifts, "summary": summarise(items, logs, tasks, ex.get("food"))}
+        return kitchen_shifts.attach_day_state(state, c)
     finally:
         if conn is None: c.close()
 
@@ -1322,6 +1335,8 @@ class H(BaseHTTPRequestHandler):
             d = q.get("date") or today()
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d): return self.send(400, {"error": "bad date"})
             return self.send(200, day_state(d))
+        if u.path == "/api/kitchen-shift":
+            return self.send(*kitchen_shifts.get_checklist(q.get("date") or today(), q.get("shift") or ""))
         if u.path == "/api/history":
             return self.send(200, history_payload())
         self.send(404, {"error": "not found"})
@@ -1378,6 +1393,11 @@ class H(BaseHTTPRequestHandler):
             except Exception: return self.send(400, {"error": "bad json"})
             if not isinstance(b, dict): return self.send(400, {"error": "bad json"})
             return self.send(*kitchen_submit(b))
+        if urlparse(self.path).path == "/api/kitchen-shift":
+            try: b = self.body()
+            except Exception: return self.send(400, {"error": "bad json"})
+            if not isinstance(b, dict): return self.send(400, {"error": "bad json"})
+            return self.send(*kitchen_shifts.submit_checklist(b))
         if urlparse(self.path).path == "/api/closing":
             try: b = self.body()
             except Exception: return self.send(400, {"error": "bad json"})
